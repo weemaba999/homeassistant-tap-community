@@ -6,7 +6,30 @@ project uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Nothing pending beyond what shipped in 1.1.1.
+### Added
+- `Last session payout` sensor (monetary, default-disabled): what the
+  charger owner receives for the most recent completed session, ex
+  VAT. Computed from the session's CDR (`GET /charger-cdrs`) and the
+  tariff it names (`GET /tariffs?tariffId=`): energy × `costPerKwh`,
+  plus start, charging-time and idle-time costs when the tariff has
+  them (grace periods and step sizes are not modelled). Tap pays out
+  the tariff: for an energy-only tariff the sum matched Tap's monthly
+  self-billing invoice to the cent over two months. The CDR's
+  `totalCostExVat` is exposed as the
+  `driver_price_ex_vat` attribute: for non-Tap drivers and roaming
+  cards it includes Tap's own fee on top of the tariff (10% on
+  pay-as-you-go), so it is higher than the payout.
+- CDR and tariff are fetched once per newly ended session (the tariff
+  per session, so a price change under the same id is picked up). A
+  CDR is matched to its session by charger, connector and end time.
+  Up to five retries while the CDR is not there yet; after that the
+  sensor shows no value rather than the previous session's. A failure
+  never fails the coordinator tick.
+
+### Changed
+- `Active tariff` sensor now shows the tariff on the charger's last
+  session CDR instead of staying empty. It no longer falls back to the
+  first known tariff, which could belong to another charger.
 
 ## [1.1.1] - 2026-05-29
 

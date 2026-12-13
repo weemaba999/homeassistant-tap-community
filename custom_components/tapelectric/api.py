@@ -34,6 +34,7 @@ from .const import (
     PATH_METER_DATA_PUSH,
     PATH_SESSION_METER_DATA,
     PATH_TARIFFS,
+    PATH_CHARGER_CDRS,
 )
 from .ocpp import reset as ocpp_reset
 from .ocpp import set_charging_profile
@@ -211,6 +212,48 @@ class TapElectricClient:
         (dict with `items` vs. bare list) here.
         """
         data = await self._request("GET", PATH_TARIFFS)
+        if isinstance(data, dict) and "items" in data:
+            return data["items"]
+        return data or []
+
+    async def get_tariff(self, tariff_id: str) -> dict | None:
+        """GET /api/v1/tariffs?tariffId=... — one tariff by its id.
+
+        Schema (verified): {id, costPerKwh, costPerStart, costPerHour,
+        costPerIdleHour, currency, type}. Amounts are ex VAT.
+        """
+        data = await self._request(
+            "GET", PATH_TARIFFS, params={"tariffId": tariff_id},
+        )
+        if isinstance(data, list):
+            return data[0] if data else None
+        return data or None
+
+    # ── Charger CDRs (verified) ─────────────────────────────────────────
+
+    async def list_charger_cdrs(
+        self,
+        *,
+        take: int = 50,
+        offset: int = 0,
+        created_after: str | None = None,   # ISO8601
+        created_before: str | None = None,  # ISO8601
+    ) -> list[dict]:
+        """Charge detail records for the CPO account, newest first.
+
+        A CDR appears about a second after a session ends. Relevant
+        fields (verified): chargerId, startDateTime, endDateTime,
+        totalEnergy (kWh), totalTimeHours, totalParkingTimeHours,
+        tariffIds, currency, totalCostExVat. totalCostExVat is the
+        price Tap charged the driver or card provider, which includes
+        Tap's own fee for non-Tap drivers; it is not the owner payout.
+        """
+        params: dict[str, Any] = {"take": take, "offset": offset}
+        if created_after:
+            params["createdAfter"] = created_after
+        if created_before:
+            params["createdBefore"] = created_before
+        data = await self._request("GET", PATH_CHARGER_CDRS, params=params)
         if isinstance(data, dict) and "items" in data:
             return data["items"]
         return data or []

@@ -30,7 +30,8 @@ device page or an energy-dashboard hookup._
 - **Basic mode** (single `sk_` API key):
   - Charger status, connector status, online / fault binary sensors
   - Session list (configurable retention), session energy, session
-    duration, last session energy
+    duration, last session energy, last session payout (owner
+    revenue from the session's CDR and your tariff)
   - Per-measurand sensors (Energy default-enabled; Power, Current,
     Voltage, SoC, Temperature available but default-hidden because
     many chargers only emit a subset)
@@ -162,7 +163,8 @@ as **Status**, **Charging**, **Plug connected**, etc.
 | Energy (short form) | sensor | ✔ | public meter-data | Some firmwares emit `Energy` instead of the long form |
 | Energy interval / export, Power\*, Current\*, Voltage, SoC, Temperature, Frequency, Power factor | sensor | ✖ | public meter-data | See [charger compatibility](#hardware-compatibility) — enable per your hardware |
 | Info | sensor | ✖ | public | Charger metadata (firmware, serial, partition) |
-| Active tariff | sensor | ✖ | public | Only populated when Tap exposes a tariff for your scope |
+| Active tariff | sensor | ✖ | public | The tariff on the last session's CDR |
+| Last session payout | sensor | ✖ | public (`/charger-cdrs` + `/tariffs`) | What you receive, ex VAT: energy × your tariff (+ start/time/idle costs; grace periods not modelled). `driver_price_ex_vat` attribute is what Tap charged the driver or card provider (includes Tap's fee for non-Tap drivers) |
 | Current session energy | sensor | ✔ | mgmt | Advanced mode only |
 | Current session duration | sensor | ✔ | mgmt | Advanced mode only |
 | Current session started at | sensor | ✔ | mgmt | Advanced mode only |
@@ -223,8 +225,9 @@ This table is community-maintained. PRs welcome.
   cross-checks connector status before treating a dangling session
   as live.
 - `GET /tariffs` requires a `tariffId` query param and has no list
-  form; the integration no longer polls it. Retail tariff data, when
-  present, surfaces via the management API's session detail.
+  form; the integration doesn't poll it. It fetches the tariff named
+  on a completed session's CDR, once per ended session. Retail tariff data,
+  when present, also surfaces via the management API's session detail.
 - Brand assets are intentionally absent — the integration shows the
   generic HA icon. See [`brands/README.md`](brands/README.md).
 
