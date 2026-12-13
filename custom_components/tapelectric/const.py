@@ -34,6 +34,7 @@ PATH_SESSION_METER_DATA = "/charger-sessions/{session_id}/session-meter-data"
 PATH_LOCATIONS_LIST = "/locations"
 PATH_WEBHOOKS = "/webhooks"
 PATH_TARIFFS = "/tariffs"
+PATH_CHARGER_CDRS = "/charger-cdrs"
 
 # ── Write endpoints (⚠️ need live test) ──────────────────────────────────
 PATH_CHARGER_OCPP_SEND = "/chargers/{charger_id}/ocpp"    # POST

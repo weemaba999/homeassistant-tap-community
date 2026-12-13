@@ -138,6 +138,7 @@ async def async_setup_entry(
         # ── Charger metadata + tariff (both opt-in) ────────────────────
         entities.append(ChargerInfoSensor(coord, cid))
         entities.append(TariffSensor(coord, cid))
+        entities.append(LastSessionPayoutSensor(coord, cid))
 
         # ── Advanced-mode sensors — only registered when the entry
         #    has opted in. Nothing created here touches the API if
@@ -619,17 +620,9 @@ class TariffSensor(_TapBase):
         self._attr_name = "Active tariff"
 
     def _active_tariff(self) -> dict | None:
-        # Schema unverified: match by chargerId or locationId, fall back
-        # to the first available tariff for single-location setups.
-        tariffs = self.coordinator.data.tariffs
-        charger = self.coordinator.data.charger(self._cid) or {}
-        loc_id = charger.get("locationId")
-        for t in tariffs:
-            if t.get("chargerId") == self._cid:
-                return t
-            if loc_id and t.get("locationId") == loc_id:
-                return t
-        return tariffs[0] if tariffs else None
+        # The tariff on this charger's last CDR. No fallback to another
+        # charger's tariff: tariffs carry no charger or location id.
+        return self.coordinator.data.tariff_for(self._cid)
 
     @property
     def native_value(self) -> str | None:
@@ -642,6 +635,52 @@ class TariffSensor(_TapBase):
     def extra_state_attributes(self) -> dict[str, Any]:
         t = self._active_tariff() or {}
         return {k: v for k, v in t.items() if k != "id"}
+
+
+class LastSessionPayoutSensor(_TapBase):
+    """Owner payout for the most recent completed session, ex VAT.
+
+    Computed from the session's CDR and the tariff the owner set
+    (energy x costPerKwh, plus start, time and idle costs when the
+    tariff has them). Tap pays out the tariff; for an energy-only tariff
+    the sum matches the monthly self-billing invoice. The CDR's own totalCostExVat is what
+    Tap charged the driver or card provider; for non-Tap drivers it
+    includes Tap's fee on top, and it is shown as the
+    `driver_price_ex_vat` attribute.
+    """
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_icon = "mdi:cash-plus"
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coord: TapCoordinator, charger_id: str) -> None:
+        super().__init__(coord, charger_id)
+        self._attr_unique_id = f"{charger_id}_last_session_payout"
+        self._attr_name = "Last session payout"
+
+    @property
+    def native_value(self) -> float | None:
+        return self.coordinator.data.last_session_payout(self._cid)
+
+    @property
+    def native_unit_of_measurement(self) -> str | None:
+        cdr = self.coordinator.data.last_cdr(self._cid) or {}
+        tariff = self.coordinator.data.tariff_for(self._cid) or {}
+        return tariff.get("currency") or cdr.get("currency")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        cdr = self.coordinator.data.last_cdr(self._cid)
+        if not cdr:
+            return {}
+        tariff = self.coordinator.data.tariff_for(self._cid) or {}
+        # Deliberately no token, address or driver fields.
+        return {
+            "energy_kwh": cdr.get("totalEnergy"),
+            "started_at": cdr.get("startDateTime"),
+            "ended_at": cdr.get("endDateTime"),
+            "cost_per_kwh": tariff.get("costPerKwh"),
+            "driver_price_ex_vat": cdr.get("totalCostExVat"),
+        }
 
 
 # ── Advanced-mode sensors (advanced_mode=True required) ─────────────────

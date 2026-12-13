@@ -282,6 +282,7 @@ def _install_ha_stubs_if_needed() -> None:
         TEMPERATURE = "temperature"
         POWER_FACTOR = "power_factor"
         TIMESTAMP = "timestamp"
+        MONETARY = "monetary"
 
     class _SensorStateClass:
         MEASUREMENT = "measurement"

@@ -40,7 +40,15 @@ class _FakeClient:
         meter_rows=None,
         raise_list_chargers=None,
         raise_sessions=None,
+        cdrs=None,
+        tariffs=None,
+        raise_cdrs=None,
     ):
+        self._cdrs = cdrs or []
+        self._tariffs = tariffs or {}
+        self._rcdr = raise_cdrs
+        self.cdr_calls = []
+        self.tariff_calls = []
         self._chargers = chargers or []
         self._sessions = sessions or []
         self._meter_rows = meter_rows or []
@@ -60,6 +68,16 @@ class _FakeClient:
     async def session_meter_data(self, session_id, *, limit=50, **kw):
         return list(self._meter_rows)
 
+    async def list_charger_cdrs(self, *, take=50, offset=0, created_after=None, created_before=None):
+        self.cdr_calls.append(created_after)
+        if self._rcdr is not None:
+            raise self._rcdr
+        return list(self._cdrs)
+
+    async def get_tariff(self, tariff_id):
+        self.tariff_calls.append(tariff_id)
+        return self._tariffs.get(tariff_id)
+
 
 class _StubCoord(TapCoordinator):
     def __init__(self, *, client, entry, mgmt=None, charger_id=None):
@@ -71,6 +89,10 @@ class _StubCoord(TapCoordinator):
         self.update_interval = timedelta(seconds=300)
         self._cold_fetched = {}
         self._consecutive_auth_failures = 0
+        self._last_cdr_by_charger = {}
+        self._tariff_by_id = {}
+        self._cdr_done = {}
+        self._cdr_attempts = {}
         self._advanced_failures = 0
         self._last_reauth_trigger = None
         self._advanced_degraded_since = None

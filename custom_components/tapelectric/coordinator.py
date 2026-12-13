@@ -10,9 +10,13 @@ Strategy:
   4. Reduce meter data into a latest-value-per-(measurand, phase) map per
      charger so sensors have O(1) lookup and can compute freshness.
   5. /tariffs is NOT polled — the endpoint requires a tariffId and has
-     no list form. TapData.tariffs is always `[]` for now; TariffSensor
+     no list form. Tariffs are fetched by the id found on a session's
+     CDR (see 6), so TapData.tariffs only holds those; TariffSensor
      handles that gracefully.
-  6. Raise Repairs issues for persistent auth failures and long-offline
+  6. When a charger's last ended session changes, fetch its CDR from
+     /charger-cdrs plus the tariff it names, once, for the owner-payout
+     sensor. Best effort: a failure never fails the tick.
+  7. Raise Repairs issues for persistent auth failures and long-offline
      chargers; clear them when the condition goes away.
 
 Options-driven (all read from entry.options with DEFAULT_OPTIONS merged in):
@@ -91,10 +95,13 @@ class TapData:
     meter_by_charger: dict[str, dict[MeterKey, dict]] = field(default_factory=dict)
     # chargerId -> active session dict (or None)
     active_by_charger: dict[str, dict | None] = field(default_factory=dict)
-    # Always [] at the moment — /tariffs needs a tariffId and isn't
-    # enumerable. Kept on the dataclass so TariffSensor stays import-
-    # and registration-safe even when empty.
+    # Tariffs seen on a CDR. /tariffs needs a tariffId and isn't
+    # enumerable, so this stays [] until the first CDR with a tariff.
     tariffs: list[dict] = field(default_factory=list)
+    # chargerId -> CDR of the most recent completed session, and
+    # tariffId -> tariff. Fetched once per ended session.
+    last_cdr_by_charger: dict[str, dict] = field(default_factory=dict)
+    tariff_by_id: dict[str, dict] = field(default_factory=dict)
 
     # Advanced-mode overlays. Populated only when the coordinator has a
     # working TapManagementClient and the management fetch succeeds on
@@ -135,6 +142,19 @@ class TapData:
             )
         conn = self.connector(charger_id, connector_id)
         return bool(conn and conn.get("status") in PLUGGED_CONNECTOR_STATES)
+
+    def last_cdr(self, charger_id: str) -> dict | None:
+        return self.last_cdr_by_charger.get(charger_id)
+
+    def tariff_for(self, charger_id: str) -> dict | None:
+        """Tariff applied to this charger's most recent completed session."""
+        cdr = self.last_cdr(charger_id) or {}
+        ids = cdr.get("tariffIds") or []
+        return self.tariff_by_id.get(ids[0]) if ids else None
+
+    def last_session_payout(self, charger_id: str) -> float | None:
+        """Owner payout (ex VAT) for the most recent completed session."""
+        return compute_payout(self.last_cdr(charger_id), self.tariff_for(charger_id))
 
     def active_for(self, charger_id: str) -> dict | None:
         return self.active_by_charger.get(charger_id)
@@ -182,6 +202,77 @@ class TapData:
             return None
 
 
+_CDR_MATCH_WINDOW = timedelta(minutes=5)
+
+
+def _parse_ts(value: Any) -> datetime | None:
+    """Parse an ISO8601 timestamp from the API to an aware UTC datetime."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _match_cdr(cdrs: list[dict], charger_id: str, session: dict) -> dict | None:
+    """The CDR of one ended charger-session, or None if it isn't there.
+
+    Same charger, same connector when both sides name one, and an end
+    time within _CDR_MATCH_WINDOW of the session's (the API reports
+    the same second in practice). Closest end time wins.
+    """
+    ended = _parse_ts(session.get("endedAt"))
+    if ended is None:
+        return None
+    conn = (session.get("charger") or {}).get("connectorId")
+    best: tuple[timedelta, dict] | None = None
+    for c in cdrs:
+        if not isinstance(c, dict) or c.get("chargerId") != charger_id:
+            continue
+        c_conn = c.get("connectorId")
+        if conn is not None and c_conn is not None and str(conn) != str(c_conn):
+            continue
+        c_end = _parse_ts(c.get("endDateTime"))
+        if c_end is None:
+            continue
+        gap = abs(c_end - ended)
+        if gap <= _CDR_MATCH_WINDOW and (best is None or gap < best[0]):
+            best = (gap, c)
+    return best[1] if best else None
+
+
+def compute_payout(cdr: dict | None, tariff: dict | None) -> float | None:
+    """Owner payout for one session, ex VAT, from its CDR and tariff.
+
+    The tariff the owner sets is what the owner receives. The CDR's
+    totalCostExVat is higher for non-Tap drivers because Tap adds its
+    own fee on top, so it is deliberately not used here.
+
+    Time costs follow OCPI: totalTimeHours includes parking time, so
+    costPerHour applies to the charging part and costPerIdleHour to the
+    parking part. Grace periods and step sizes are not modelled; for
+    energy-only tariffs the result is exact.
+    """
+    if not cdr or not tariff:
+        return None
+    try:
+        total_h = float(cdr.get("totalTimeHours") or 0)
+        parking_h = float(cdr.get("totalParkingTimeHours") or 0)
+        payout = (
+            float(cdr.get("totalEnergy") or 0) * float(tariff.get("costPerKwh") or 0)
+            + float(tariff.get("costPerStart") or 0)
+            + max(total_h - parking_h, 0.0) * float(tariff.get("costPerHour") or 0)
+            + parking_h * float(tariff.get("costPerIdleHour") or 0)
+        )
+    except (TypeError, ValueError):
+        return None
+    return round(payout, 2)
+
+
 class TapCoordinator(DataUpdateCoordinator[TapData]):
     # Trigger reauth after N consecutive management-auth failures, and
     # at most once per cool-off period (so we don't spawn a reauth flow
@@ -189,6 +280,9 @@ class TapCoordinator(DataUpdateCoordinator[TapData]):
     _ADVANCED_FAILURE_REAUTH_THRESHOLD = 3
     _ADVANCED_REAUTH_COOLDOWN = timedelta(minutes=30)
     _DEGRADED_LOG_INTERVAL = timedelta(hours=1)
+    # Retries per ended session when its CDR isn't there yet or a fetch
+    # fails. A CDR normally appears about a second after the session ends.
+    _CDR_MAX_ATTEMPTS = 5
 
     def __init__(
         self,
@@ -210,6 +304,12 @@ class TapCoordinator(DataUpdateCoordinator[TapData]):
         self.scope_charger_id = charger_id
         self._cold_fetched: dict[str, str] = {}
         self._consecutive_auth_failures = 0
+
+        # CDR/payout bookkeeping (see _refresh_last_cdrs).
+        self._last_cdr_by_charger: dict[str, dict] = {}
+        self._tariff_by_id: dict[str, dict] = {}
+        self._cdr_done: dict[str, str] = {}
+        self._cdr_attempts: dict[str, int] = {}
 
         # Advanced-mode bookkeeping. Only meaningful when self.mgmt is
         # not None, but initialised unconditionally so the rest of the
@@ -235,10 +335,8 @@ class TapCoordinator(DataUpdateCoordinator[TapData]):
 
         # NOTE: /tariffs is NOT a list endpoint on this API — per Tap's
         # OpenAPI it requires a tariffId query param and otherwise
-        # returns 400 every call. We stopped polling it to keep the
-        # debug log clean; if a tariffId is ever exposed on a charger
-        # or connector object we can fetch that specific tariff later.
-        tariffs: list[dict] = []
+        # returns 400 every call. We fetch a tariff only by the id on a
+        # session's CDR, in _refresh_last_cdrs.
         try:
             chargers, sessions = await asyncio.gather(
                 self.client.list_chargers(),
@@ -320,6 +418,10 @@ class TapCoordinator(DataUpdateCoordinator[TapData]):
         if tasks:
             await asyncio.gather(*tasks)
 
+        # CDR + tariff of the last completed session (owner payout).
+        # Best effort: never fails the tick.
+        await self._refresh_last_cdrs(last_ended_by_charger)
+
         # Advanced-mode fetch (management API). Never allowed to fail
         # the whole coordinator — degrade silently, log rate-limited.
         mgmt_active, mgmt_closed, mgmt_ok = await self._fetch_mgmt_sessions(
@@ -352,11 +454,98 @@ class TapCoordinator(DataUpdateCoordinator[TapData]):
             recent_sessions=sessions,
             meter_by_charger=meter_by_charger,
             active_by_charger=active_by_charger,
-            tariffs=tariffs,
+            tariffs=list(self._tariff_by_id.values()),
+            last_cdr_by_charger=dict(self._last_cdr_by_charger),
+            tariff_by_id=dict(self._tariff_by_id),
             mgmt_active_by_charger=mgmt_active,
             mgmt_last_closed_by_charger=mgmt_closed,
             mgmt_fresh=mgmt_ok,
         )
+
+    # ── CDR / payout fetch ─────────────────────────────────────────────
+
+    async def _refresh_last_cdrs(
+        self, last_ended_by_charger: dict[str, dict | None],
+    ) -> None:
+        """Fetch the CDR (and its tariff) once per newly ended session.
+
+        One /charger-cdrs call covers every charger with a new ended
+        session; nothing is fetched while the last ended session is
+        unchanged. CDRs carry no session id, so they are matched by
+        charger, connector and end time (_match_cdr). A session whose
+        CDR is missing or whose fetch fails is retried on the next tick,
+        at most _CDR_MAX_ATTEMPTS times; after that the charger shows no
+        payout rather than the previous session's. Only the first of
+        several tariffIds is used.
+        """
+        current = {
+            cid: s for cid, s in last_ended_by_charger.items()
+            if s and s.get("id")
+        }
+        # Forget attempt counters of sessions that are no longer last.
+        live = {s["id"] for s in current.values()}
+        self._cdr_attempts = {
+            sid: n for sid, n in self._cdr_attempts.items() if sid in live
+        }
+
+        pending = {
+            cid: s for cid, s in current.items()
+            if self._cdr_done.get(cid) != s["id"]
+            and self._cdr_attempts.get(s["id"], 0) < self._CDR_MAX_ATTEMPTS
+        }
+        if not pending:
+            return
+
+        def _failed(cid: str, sid: str) -> None:
+            n = self._cdr_attempts.get(sid, 0) + 1
+            self._cdr_attempts[sid] = n
+            if n >= self._CDR_MAX_ATTEMPTS:
+                _LOGGER.debug("No CDR for session %s; giving up", sid)
+                self._last_cdr_by_charger.pop(cid, None)
+
+        starts = [
+            ts for ts in (_parse_ts(s.get("startedAt")) for s in pending.values())
+            if ts is not None
+        ]
+        created_after = (
+            min(starts).strftime("%Y-%m-%dT%H:%M:%SZ") if starts else None
+        )
+        try:
+            cdrs = await self.client.list_charger_cdrs(created_after=created_after)
+        except TapElectricError as err:
+            _LOGGER.debug("CDR fetch failed: %s", err)
+            cdrs = None
+        if not isinstance(cdrs, list):
+            for cid, s in pending.items():
+                _failed(cid, s["id"])
+            return
+
+        for cid, ended in pending.items():
+            sid = ended["id"]
+            cdr = _match_cdr(cdrs, cid, ended)
+            if cdr is None:
+                _failed(cid, sid)
+                continue
+
+            tariff_ids = cdr.get("tariffIds") or []
+            tid = tariff_ids[0] if tariff_ids else None
+            if tid:
+                # Fetched per session so a price change under the same id
+                # is picked up; the cache only covers a failed fetch.
+                try:
+                    tariff = await self.client.get_tariff(tid)
+                except TapElectricError as err:
+                    _LOGGER.debug("Tariff fetch failed for %s: %s", tid, err)
+                    tariff = None
+                if isinstance(tariff, dict) and tariff:
+                    self._tariff_by_id[tid] = tariff
+                elif tid not in self._tariff_by_id:
+                    _failed(cid, sid)
+                    continue
+
+            self._last_cdr_by_charger[cid] = cdr
+            self._cdr_done[cid] = sid
+            self._cdr_attempts.pop(sid, None)
 
     # ── Advanced mode / management fetch ───────────────────────────────
 
